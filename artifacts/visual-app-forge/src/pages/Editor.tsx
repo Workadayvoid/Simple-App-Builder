@@ -1,461 +1,504 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useRoute } from 'wouter';
-import * as Blockly from 'blockly/core';
-import { TOOLBOX_XML, initBlocks, generateReactNativeCode } from '@/lib/blocks';
 import { useGetProject, useUpdateProject, useAiRefineProject } from '@workspace/api-client-react';
+import {
+  AppDesign, Page, WidgetNode, WidgetType, WidgetProps,
+  createWidget, createDefaultDesign, createTodoTemplate,
+  addWidget, removeWidget, updateWidgetProps, updateWidgetName,
+  moveWidgetUp, moveWidgetDown, findWidget, isContainer, genId,
+} from '@/lib/widgetTree';
+import { generateRNCode } from '@/lib/codeGen';
+import { WidgetCanvas } from '@/components/WidgetCanvas';
+import { WidgetPalette } from '@/components/WidgetPalette';
+import { WidgetTreePanel } from '@/components/WidgetTreePanel';
+import { PropertiesPanel } from '@/components/PropertiesPanel';
 import { CodePanel } from '@/components/CodePanel';
-import { PhonePreview } from '@/components/PhonePreview';
-import { PropertiesSidebar } from '@/components/PropertiesSidebar';
 import { exportToExpo } from '@/lib/export';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import {
-  ChevronLeft, Save, Download, Sparkles, Smartphone, Code2,
-  Loader2, Play, Undo2, Redo2, Upload, FileCode2, QrCode, X, Copy, Check
-} from 'lucide-react';
-import { useToast } from '@/hooks/use-toast';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import {
+  ChevronLeft, Save, Download, Sparkles, Code2, Smartphone,
+  Loader2, Plus, X, Undo2, Redo2, QrCode, Copy, Check
+} from 'lucide-react';
+import { useToast } from '@/hooks/use-toast';
 
-const workspaceRef = { current: null as Blockly.WorkspaceSvg | null };
-
-type RightTab = 'properties' | 'preview' | 'code';
+type ViewMode = 'design' | 'code';
 
 export default function Editor() {
   const [, params] = useRoute('/editor/:id');
   const projectId = parseInt(params?.id || '0');
   const { toast } = useToast();
 
-  const blocklyDiv = useRef<HTMLDivElement>(null);
-  const xmlInputRef = useRef<HTMLInputElement>(null);
-
-  const [code, setCode] = useState('');
-  const [isSaving, setIsSaving] = useState(false);
-  const [projectName, setProjectName] = useState('');
-  const [rightTab, setRightTab] = useState<RightTab>('preview');
-  const [aiModalOpen, setAiModalOpen] = useState(false);
-  const [aiResult, setAiResult] = useState('');
-  const [qrModalOpen, setQrModalOpen] = useState(false);
-  const [codeCopied, setCodeCopied] = useState(false);
-  const [selectedBlock, setSelectedBlock] = useState<Blockly.BlockSvg | null>(null);
-  const [canUndo, setCanUndo] = useState(false);
-  const [canRedo, setCanRedo] = useState(false);
-
   const { data: project, isLoading } = useGetProject(projectId);
   const updateProject = useUpdateProject();
   const aiRefine = useAiRefineProject();
 
-  const updateUndoRedo = useCallback(() => {
-    if (!workspaceRef.current) return;
-    setCanUndo(workspaceRef.current.undoStack_.length > 0);
-    setCanRedo(workspaceRef.current.redoStack_.length > 0);
-  }, []);
+  const [projectName, setProjectName] = useState('');
+  const [design, setDesign] = useState<AppDesign | null>(null);
+  const [currentPageId, setCurrentPageId] = useState<string>('');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<ViewMode>('design');
+  const [isSaving, setIsSaving] = useState(false);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
+  const [aiResult, setAiResult] = useState('');
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [codeCopied, setCodeCopied] = useState(false);
 
+  // History for undo/redo
+  const historyRef = useRef<AppDesign[]>([]);
+  const futureRef = useRef<AppDesign[]>([]);
+
+  // Load project
   useEffect(() => {
-    if (!blocklyDiv.current || isLoading || !project) return;
-    if (workspaceRef.current) return;
-
-    initBlocks();
-
-    workspaceRef.current = Blockly.inject(blocklyDiv.current, {
-      toolbox: TOOLBOX_XML,
-      theme: Blockly.Theme.defineTheme('dark', {
-        base: Blockly.Themes.Classic,
-        componentStyles: {
-          workspaceBackgroundColour: '#0f1115',
-          toolboxBackgroundColour: '#0f1115',
-          toolboxForegroundColour: '#e2e8f0',
-          flyoutBackgroundColour: '#1e293b',
-          flyoutForegroundColour: '#e2e8f0',
-          flyoutOpacity: 0.95,
-          scrollbarColour: '#334155',
-          insertionMarkerColour: '#fff',
-          insertionMarkerOpacity: 0.3,
-          markerColour: '#fff',
-          cursorColour: '#fff'
-        }
-      }),
-      grid: { spacing: 25, length: 3, colour: '#1e293b', snap: true },
-      zoom: { controls: true, wheel: true, startScale: 0.9, maxScale: 3, minScale: 0.3, scaleSpeed: 1.2 },
-      trashcan: true,
-      move: { scrollbars: { horizontal: true, vertical: true }, drag: true, wheel: true }
-    });
-
+    if (!project) return;
     setProjectName(project.name);
-
-    if (project.blockXml) {
-      try {
-        const dom = Blockly.utils.xml.textToDom(project.blockXml);
-        Blockly.Xml.domToWorkspace(dom, workspaceRef.current);
-      } catch (e) {
-        console.error("Failed to parse XML", e);
+    let loaded: AppDesign;
+    try {
+      const raw = (project as any).widgetJson || (project as any).blockXml;
+      if (raw && raw.startsWith('{')) {
+        loaded = JSON.parse(raw);
+      } else {
+        // If template or blank, use defaults
+        loaded = (project as any).templateType === 'todo'
+          ? createTodoTemplate()
+          : createDefaultDesign();
       }
+    } catch {
+      loaded = createDefaultDesign();
     }
+    setDesign(loaded);
+    setCurrentPageId(loaded.pages[0]?.id ?? '');
+  }, [project]);
 
-    const onChange = (event: Blockly.Events.Abstract) => {
-      if (!workspaceRef.current) return;
-      const newCode = generateReactNativeCode(workspaceRef.current);
-      setCode(newCode);
-      updateUndoRedo();
+  const currentPage = design?.pages.find(p => p.id === currentPageId) ?? design?.pages[0] ?? null;
 
-      // Track selected block
-      if (event.type === Blockly.Events.SELECTED) {
-        const selEvent = event as any;
-        const blockId = selEvent.newElementId;
-        if (blockId && workspaceRef.current) {
-          const block = workspaceRef.current.getBlockById(blockId);
-          setSelectedBlock(block as Blockly.BlockSvg | null);
-          if (block) setRightTab('properties');
-        } else {
-          setSelectedBlock(null);
-        }
-      }
-    };
-
-    workspaceRef.current.addChangeListener(onChange);
-    const newCode = generateReactNativeCode(workspaceRef.current);
-    setCode(newCode);
-
-    return () => {
-      if (workspaceRef.current) {
-        workspaceRef.current.dispose();
-        workspaceRef.current = null;
-      }
-    };
-  }, [isLoading, project, updateUndoRedo]);
-
-  const handleFieldChange = useCallback((blockId: string, fieldName: string, value: string) => {
-    if (!workspaceRef.current) return;
-    const block = workspaceRef.current.getBlockById(blockId);
-    if (!block) return;
-    block.setFieldValue(value, fieldName);
-    // Trigger re-render of properties to reflect new value
-    setSelectedBlock(block as Blockly.BlockSvg);
+  const pushHistory = useCallback((prev: AppDesign) => {
+    historyRef.current = [...historyRef.current.slice(-49), prev];
+    futureRef.current = [];
   }, []);
 
-  const handleUndo = () => {
-    workspaceRef.current?.undo(false);
-    updateUndoRedo();
+  const setDesignWithHistory = useCallback((newDesign: AppDesign) => {
+    setDesign(prev => {
+      if (prev) pushHistory(prev);
+      return newDesign;
+    });
+  }, [pushHistory]);
+
+  const undo = useCallback(() => {
+    if (!historyRef.current.length) return;
+    setDesign(prev => {
+      if (prev) futureRef.current = [prev, ...futureRef.current.slice(0, 49)];
+      return historyRef.current.pop()!;
+    });
+  }, []);
+
+  const redo = useCallback(() => {
+    if (!futureRef.current.length) return;
+    setDesign(prev => {
+      if (prev) historyRef.current = [...historyRef.current.slice(-49), prev];
+      return futureRef.current.shift()!;
+    });
+  }, []);
+
+  // ── Page operations ───────────────────────────────────────────────
+  const addPage = () => {
+    if (!design) return;
+    const name = `Page ${design.pages.length + 1}`;
+    const newPage: Page = {
+      id: genId(),
+      name,
+      root: { ...createWidget('screen'), name },
+    };
+    const next = { ...design, pages: [...design.pages, newPage] };
+    setDesignWithHistory(next);
+    setCurrentPageId(newPage.id);
   };
 
-  const handleRedo = () => {
-    workspaceRef.current?.undo(true);
-    updateUndoRedo();
+  const deletePage = (pageId: string) => {
+    if (!design || design.pages.length <= 1) return;
+    const next = { ...design, pages: design.pages.filter(p => p.id !== pageId) };
+    setDesignWithHistory(next);
+    if (currentPageId === pageId) setCurrentPageId(next.pages[0].id);
   };
 
+  const renamePage = (pageId: string, name: string) => {
+    if (!design) return;
+    const next = {
+      ...design,
+      pages: design.pages.map(p => p.id === pageId ? { ...p, name } : p),
+    };
+    setDesign(next);
+  };
+
+  // ── Widget operations ─────────────────────────────────────────────
+  const updatePageRoot = useCallback((newRoot: WidgetNode) => {
+    if (!design || !currentPage) return;
+    const next = {
+      ...design,
+      pages: design.pages.map(p => p.id === currentPage.id ? { ...p, root: newRoot } : p),
+    };
+    setDesignWithHistory(next);
+  }, [design, currentPage, setDesignWithHistory]);
+
+  const handleDrop = useCallback((parentId: string, type: WidgetType) => {
+    if (!currentPage) return;
+    const newWidget = createWidget(type);
+    updatePageRoot(addWidget(currentPage.root, parentId, newWidget));
+    setSelectedId(newWidget.id);
+  }, [currentPage, updatePageRoot]);
+
+  const handleDelete = useCallback((id: string) => {
+    if (!currentPage || id === currentPage.root.id) return;
+    updatePageRoot(removeWidget(currentPage.root, id));
+    setSelectedId(null);
+  }, [currentPage, updatePageRoot]);
+
+  const handlePropsChange = useCallback((props: Partial<WidgetProps>) => {
+    if (!currentPage || !selectedId) return;
+    const next = {
+      ...design!,
+      pages: design!.pages.map(p =>
+        p.id === currentPage.id
+          ? { ...p, root: updateWidgetProps(p.root, selectedId, props) }
+          : p
+      ),
+    };
+    setDesign(next); // no history push for continuous slider drag
+  }, [design, currentPage, selectedId]);
+
+  const handleNameChange = useCallback((name: string) => {
+    if (!currentPage || !selectedId) return;
+    const next = {
+      ...design!,
+      pages: design!.pages.map(p =>
+        p.id === currentPage.id
+          ? { ...p, root: updateWidgetName(p.root, selectedId, name) }
+          : p
+      ),
+    };
+    setDesign(next);
+  }, [design, currentPage, selectedId]);
+
+  const handleMoveUp = useCallback((id: string) => {
+    if (!currentPage) return;
+    updatePageRoot(moveWidgetUp(currentPage.root, id));
+  }, [currentPage, updatePageRoot]);
+
+  const handleMoveDown = useCallback((id: string) => {
+    if (!currentPage) return;
+    updatePageRoot(moveWidgetDown(currentPage.root, id));
+  }, [currentPage, updatePageRoot]);
+
+  // ── Keyboard shortcuts ────────────────────────────────────────────
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || (e.key === 'z' && e.shiftKey))) { e.preventDefault(); redo(); }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedId && !(e.target instanceof HTMLInputElement) && !(e.target instanceof HTMLTextAreaElement)) {
+        handleDelete(selectedId);
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, [undo, redo, selectedId, handleDelete]);
+
+  // ── Save ──────────────────────────────────────────────────────────
   const handleSave = async () => {
-    if (!workspaceRef.current || !project) return;
+    if (!design || !project) return;
     setIsSaving(true);
     try {
-      const xml = Blockly.Xml.workspaceToDom(workspaceRef.current);
-      const xmlText = Blockly.Xml.domToText(xml);
+      const code = generateRNCode(design);
       await updateProject.mutateAsync({
         id: project.id,
-        data: { name: projectName, blockXml: xmlText }
+        data: { name: projectName, blockXml: JSON.stringify(design) } as any,
       });
-      toast({ title: "Saved successfully" });
+      toast({ title: 'Saved!' });
     } catch (err: any) {
-      toast({ title: "Failed to save", description: err.message, variant: "destructive" });
+      toast({ title: 'Save failed', description: err.message, variant: 'destructive' });
     } finally {
       setIsSaving(false);
     }
   };
 
+  // ── Export ────────────────────────────────────────────────────────
   const handleExport = async () => {
-    if (!project) return;
+    if (!design) return;
     try {
-      await exportToExpo(projectName || project.name, code);
-      toast({ title: "Exported successfully", description: "Your Expo ZIP is downloading" });
+      await exportToExpo(projectName, generateRNCode(design));
+      toast({ title: 'Exported!', description: 'Expo ZIP downloading' });
     } catch (err: any) {
-      toast({ title: "Export failed", description: err.message, variant: "destructive" });
+      toast({ title: 'Export failed', description: err.message, variant: 'destructive' });
     }
   };
 
-  const handleExportXml = () => {
-    if (!workspaceRef.current) return;
-    const xml = Blockly.Xml.workspaceToDom(workspaceRef.current);
-    const xmlText = Blockly.Xml.domToText(xml);
-    const blob = new Blob([xmlText], { type: 'application/xml' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${projectName || 'project'}.xml`;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast({ title: "XML exported", description: "Share this file with others to remix your project" });
-  };
-
-  const handleImportXml = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !workspaceRef.current) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      try {
-        const xmlText = ev.target?.result as string;
-        const dom = Blockly.utils.xml.textToDom(xmlText);
-        workspaceRef.current!.clear();
-        Blockly.Xml.domToWorkspace(dom, workspaceRef.current!);
-        toast({ title: "XML imported successfully" });
-      } catch (err: any) {
-        toast({ title: "Import failed", description: "Invalid XML file", variant: "destructive" });
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
-  };
-
+  // ── AI Refine ─────────────────────────────────────────────────────
   const handleAiRefine = async () => {
-    if (!workspaceRef.current || !project) return;
-    const xml = Blockly.Xml.workspaceToDom(workspaceRef.current);
-    const xmlText = Blockly.Xml.domToText(xml);
+    if (!design || !project) return;
+    const code = generateRNCode(design);
     try {
       setAiModalOpen(true);
       setAiResult('');
-      const res = await aiRefine.mutateAsync({ id: project.id, data: { blockJson: xmlText } });
+      const res = await aiRefine.mutateAsync({ id: project.id, data: { blockJson: code } });
       setAiResult(res.refinedCode);
     } catch (err: any) {
-      toast({ title: "AI Error", description: err.message, variant: "destructive" });
+      toast({ title: 'AI Error', description: err.message, variant: 'destructive' });
       setAiModalOpen(false);
     }
   };
 
   const handleCopyCode = async () => {
-    await navigator.clipboard.writeText(aiResult || code);
+    const text = aiResult || (design ? generateRNCode(design) : '');
+    await navigator.clipboard.writeText(text);
     setCodeCopied(true);
     setTimeout(() => setCodeCopied(false), 2000);
   };
 
-  const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent('https://snack.expo.dev/')}`;
+  const selectedWidget = design && selectedId && currentPage
+    ? findWidget(currentPage.root, selectedId)
+    : null;
 
-  if (isLoading) {
+  if (isLoading || !design || !currentPage) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
-        <Play className="w-8 h-8 text-primary animate-spin" />
+        <Loader2 className="w-8 h-8 text-primary animate-spin" />
       </div>
     );
   }
 
+  const generatedCode = generateRNCode(design);
+
   return (
     <TooltipProvider delayDuration={300}>
-      <div className="h-screen w-full flex flex-col bg-background overflow-hidden text-foreground">
-        {/* Hidden XML file input */}
-        <input ref={xmlInputRef} type="file" accept=".xml" className="hidden" onChange={handleImportXml} />
+      <div className="h-screen w-full flex flex-col bg-[#080b10] overflow-hidden text-foreground">
 
-        {/* Toolbar */}
-        <header className="h-14 shrink-0 border-b border-border/50 bg-card/80 backdrop-blur px-3 flex items-center justify-between z-10 gap-2">
-          <div className="flex items-center gap-2 min-w-0">
+        {/* ── Toolbar ─────────────────────────────────────────────── */}
+        <header className="h-12 shrink-0 border-b border-border/40 bg-card/60 backdrop-blur px-3 flex items-center gap-2 z-20">
+          {/* Left */}
+          <div className="flex items-center gap-1 shrink-0">
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" onClick={() => window.location.href = import.meta.env.BASE_URL} className="text-muted-foreground hover:text-foreground shrink-0 h-8 w-8">
+                <Button variant="ghost" size="icon" onClick={() => window.location.href = import.meta.env.BASE_URL} className="h-8 w-8 text-muted-foreground">
                   <ChevronLeft className="w-4 h-4" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Back to Dashboard</TooltipContent>
+              <TooltipContent>Dashboard</TooltipContent>
             </Tooltip>
             <Input
               value={projectName}
               onChange={(e) => setProjectName(e.target.value)}
-              className="w-40 h-8 bg-transparent border-transparent hover:border-border/50 focus-visible:ring-primary/20 font-mono font-bold text-base px-2 rounded-md"
+              className="w-36 h-7 bg-transparent border-transparent hover:border-border/50 focus-visible:ring-0 font-semibold text-sm px-2"
             />
-            {/* Undo / Redo */}
-            <div className="flex items-center gap-0.5 ml-1">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="ghost" size="icon" onClick={handleUndo} disabled={!canUndo} className="h-8 w-8 text-muted-foreground hover:text-foreground disabled:opacity-30">
-                    <Undo2 className="w-3.5 h-3.5" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Undo (Ctrl+Z)</TooltipContent>
-              </Tooltip>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="ghost" size="icon" onClick={handleRedo} disabled={!canRedo} className="h-8 w-8 text-muted-foreground hover:text-foreground disabled:opacity-30">
-                    <Redo2 className="w-3.5 h-3.5" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Redo (Ctrl+Y)</TooltipContent>
-              </Tooltip>
-            </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {/* Import / Export XML */}
+          {/* Page tabs — center */}
+          <div className="flex-1 flex items-center gap-1 overflow-x-auto scrollbar-none px-2">
+            {design.pages.map(pg => (
+              <div
+                key={pg.id}
+                className={`shrink-0 flex items-center gap-1 px-3 h-7 rounded-md text-xs font-medium cursor-pointer transition-colors border
+                  ${pg.id === currentPageId
+                    ? 'bg-primary/10 border-primary/30 text-primary'
+                    : 'border-transparent text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                  }`}
+                onClick={() => { setCurrentPageId(pg.id); setSelectedId(null); }}
+              >
+                <span>{pg.name}</span>
+                {design.pages.length > 1 && (
+                  <button
+                    className="ml-1 opacity-50 hover:opacity-100 hover:text-red-400"
+                    onClick={(e) => { e.stopPropagation(); deletePage(pg.id); }}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            ))}
+            <button
+              className="shrink-0 flex items-center gap-1 px-2 h-7 rounded-md text-xs text-muted-foreground hover:text-foreground hover:bg-secondary/50 transition-colors"
+              onClick={addPage}
+            >
+              <Plus className="w-3 h-3" /> Page
+            </button>
+          </div>
+
+          {/* Right actions */}
+          <div className="flex items-center gap-1 shrink-0">
+            {/* View toggle */}
+            <div className="flex items-center bg-secondary/40 rounded-lg p-0.5 border border-border/40 mr-2">
+              <button
+                onClick={() => setViewMode('design')}
+                className={`flex items-center gap-1.5 px-3 h-6 rounded-md text-xs font-medium transition-colors
+                  ${viewMode === 'design' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'}`}
+              >
+                <Smartphone className="w-3 h-3" /> Design
+              </button>
+              <button
+                onClick={() => setViewMode('code')}
+                className={`flex items-center gap-1.5 px-3 h-6 rounded-md text-xs font-medium transition-colors
+                  ${viewMode === 'code' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'}`}
+              >
+                <Code2 className="w-3 h-3" /> Code
+              </button>
+            </div>
+
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" onClick={() => xmlInputRef.current?.click()} className="h-8 w-8 text-muted-foreground hover:text-foreground">
-                  <Upload className="w-3.5 h-3.5" />
+                <Button variant="ghost" size="icon" onClick={undo} className="h-7 w-7 text-muted-foreground">
+                  <Undo2 className="w-3.5 h-3.5" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Import XML</TooltipContent>
+              <TooltipContent>Undo (Ctrl+Z)</TooltipContent>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" onClick={handleExportXml} className="h-8 w-8 text-muted-foreground hover:text-foreground">
-                  <FileCode2 className="w-3.5 h-3.5" />
+                <Button variant="ghost" size="icon" onClick={redo} className="h-7 w-7 text-muted-foreground">
+                  <Redo2 className="w-3.5 h-3.5" />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Export XML</TooltipContent>
+              <TooltipContent>Redo (Ctrl+Y)</TooltipContent>
             </Tooltip>
 
-            <div className="w-px h-5 bg-border/50 mx-0.5" />
+            <div className="w-px h-4 bg-border/40 mx-1" />
 
-            {/* QR */}
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" onClick={() => setQrModalOpen(true)} className="h-8 w-8 text-muted-foreground hover:text-foreground">
-                  <QrCode className="w-3.5 h-3.5" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>Expo QR Preview</TooltipContent>
-            </Tooltip>
-
-            <div className="w-px h-5 bg-border/50 mx-0.5" />
-
-            <Button variant="outline" size="sm" onClick={handleAiRefine} className="rounded-lg h-8 px-3 border-primary/30 text-primary hover:bg-primary/10 text-xs font-semibold">
-              <Sparkles className="w-3.5 h-3.5 mr-1.5" />
-              AI Refine
+            <Button variant="ghost" size="sm" onClick={() => setQrModalOpen(true)} className="h-7 px-2 text-muted-foreground hover:text-foreground text-xs gap-1.5">
+              <QrCode className="w-3.5 h-3.5" />
             </Button>
-            <Button variant="outline" size="sm" onClick={handleExport} className="rounded-lg h-8 px-3 bg-secondary border-border/50 text-xs font-semibold">
-              <Download className="w-3.5 h-3.5 mr-1.5" />
-              Export ZIP
+            <Button variant="outline" size="sm" onClick={handleAiRefine} className="h-7 px-2.5 border-primary/30 text-primary hover:bg-primary/10 text-xs gap-1.5">
+              <Sparkles className="w-3.5 h-3.5" /> AI
             </Button>
-            <Button size="sm" onClick={handleSave} disabled={isSaving} className="rounded-lg h-8 px-3 bg-primary hover:bg-primary/90 shadow-md shadow-primary/20 font-semibold text-xs">
-              {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" /> : <Save className="w-3.5 h-3.5 mr-1.5" />}
+            <Button variant="outline" size="sm" onClick={handleExport} className="h-7 px-2.5 text-xs gap-1.5">
+              <Download className="w-3.5 h-3.5" /> Export
+            </Button>
+            <Button size="sm" onClick={handleSave} disabled={isSaving} className="h-7 px-3 bg-primary text-xs gap-1.5 font-semibold">
+              {isSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
               Save
             </Button>
           </div>
         </header>
 
-        {/* Main Workspace */}
+        {/* ── Main 3-column layout ─────────────────────────────────── */}
         <div className="flex-1 flex overflow-hidden">
-          {/* Blockly Area */}
-          <div className="flex-1 h-full relative" ref={blocklyDiv} />
 
-          {/* Right Panel */}
-          <div className="w-[380px] shrink-0 border-l border-border/50 bg-[#0f1115] flex flex-col z-10 shadow-2xl">
-            {/* Tab bar */}
-            <div className="h-10 shrink-0 border-b border-border/50 flex items-stretch bg-card/50">
-              {(['properties', 'preview', 'code'] as RightTab[]).map((tab) => (
-                <button
-                  key={tab}
-                  onClick={() => setRightTab(tab)}
-                  className={`flex-1 text-xs font-semibold tracking-wide uppercase transition-colors relative
-                    ${rightTab === tab
-                      ? 'text-primary bg-background/50'
-                      : 'text-muted-foreground hover:text-foreground'}`}
-                >
-                  {tab === 'properties' && '⚙ Props'}
-                  {tab === 'preview' && <span className="flex items-center justify-center gap-1"><Smartphone className="w-3 h-3" />Preview</span>}
-                  {tab === 'code' && <span className="flex items-center justify-center gap-1"><Code2 className="w-3 h-3" />Code</span>}
-                  {rightTab === tab && (
-                    <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-primary rounded-t" />
-                  )}
-                </button>
-              ))}
+          {/* Left panel: Palette (top) + Tree (bottom) */}
+          <div className="w-52 shrink-0 border-r border-border/40 bg-card/30 flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <WidgetPalette onDragStart={() => {}} />
             </div>
+            <div className="h-48 shrink-0 overflow-hidden border-t border-border/30">
+              <WidgetTreePanel
+                root={currentPage.root}
+                selectedId={selectedId}
+                onSelect={setSelectedId}
+                onDelete={handleDelete}
+                onMoveUp={handleMoveUp}
+                onMoveDown={handleMoveDown}
+                onDropWidget={handleDrop}
+              />
+            </div>
+          </div>
 
-            {/* Tab content */}
+          {/* Center: Canvas or Code */}
+          <div className="flex-1 flex flex-col overflow-hidden">
+            {viewMode === 'design' ? (
+              <WidgetCanvas
+                root={currentPage.root}
+                selectedId={selectedId}
+                onSelect={setSelectedId}
+                onDrop={handleDrop}
+              />
+            ) : (
+              <div className="flex-1 p-6 overflow-hidden">
+                <div className="h-full flex flex-col gap-3">
+                  <div className="flex justify-between items-center">
+                    <span className="text-xs font-mono text-muted-foreground uppercase tracking-wider">Generated React Native Code</span>
+                    <Button variant="outline" size="sm" onClick={handleCopyCode} className="h-7 text-xs border-border/40 gap-1.5">
+                      {codeCopied ? <Check className="w-3.5 h-3.5 text-green-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      {codeCopied ? 'Copied!' : 'Copy'}
+                    </Button>
+                  </div>
+                  <div className="flex-1 overflow-hidden">
+                    <CodePanel code={generatedCode} />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right panel: Properties */}
+          <div className="w-64 shrink-0 border-l border-border/40 bg-card/30 flex flex-col overflow-hidden">
+            <div className="h-9 shrink-0 border-b border-border/30 flex items-center px-4">
+              <span className="text-[10px] font-bold tracking-widest uppercase text-muted-foreground">Properties</span>
+            </div>
             <div className="flex-1 overflow-hidden">
-              {rightTab === 'properties' && (
-                <PropertiesSidebar
-                  selectedBlock={selectedBlock}
-                  onFieldChange={handleFieldChange}
-                />
-              )}
-              {rightTab === 'code' && (
-                <div className="h-full p-4">
-                  <CodePanel code={code} />
-                </div>
-              )}
-              {rightTab === 'preview' && (
-                <div className="h-full p-4">
-                  <PhonePreview code={code} />
-                </div>
-              )}
+              <PropertiesPanel
+                widget={selectedWidget ?? null}
+                onChange={handlePropsChange}
+                onNameChange={handleNameChange}
+              />
             </div>
           </div>
         </div>
 
-        {/* AI Refine Modal */}
+        {/* ── AI Refine Modal ──────────────────────────────────────── */}
         <Dialog open={aiModalOpen} onOpenChange={setAiModalOpen}>
           <DialogContent className="max-w-3xl h-[80vh] bg-card border-border/50 flex flex-col p-0 overflow-hidden">
-            <DialogHeader className="p-6 pb-2 shrink-0">
-              <DialogTitle className="flex items-center text-xl font-bold font-mono text-primary">
-                <Sparkles className="w-5 h-5 mr-2" />
-                AI Refined Code
+            <DialogHeader className="p-5 pb-2 shrink-0">
+              <DialogTitle className="flex items-center gap-2 text-lg font-bold font-mono text-primary">
+                <Sparkles className="w-5 h-5" /> AI Refined Code
               </DialogTitle>
-              <p className="text-sm text-muted-foreground mt-1">
-                Polished React Native code generated from your blocks.
-              </p>
+              <p className="text-xs text-muted-foreground mt-1">Polished React Native code from your widget design.</p>
             </DialogHeader>
-            <div className="flex-1 overflow-hidden p-6 pt-2 flex flex-col gap-3">
+            <div className="flex-1 overflow-hidden p-5 pt-2 flex flex-col gap-2">
               {!aiResult ? (
-                <div className="w-full flex-1 flex flex-col items-center justify-center border border-border/50 border-dashed rounded-xl bg-background/50">
-                  <Loader2 className="w-8 h-8 text-primary animate-spin mb-4" />
-                  <p className="text-muted-foreground font-mono text-sm animate-pulse">Analyzing blocks and writing code...</p>
+                <div className="flex-1 flex flex-col items-center justify-center border border-dashed border-border/50 rounded-xl bg-background/50">
+                  <Loader2 className="w-8 h-8 text-primary animate-spin mb-3" />
+                  <p className="text-xs text-muted-foreground animate-pulse font-mono">Analyzing your design...</p>
                 </div>
               ) : (
                 <>
                   <div className="flex justify-end">
-                    <Button variant="outline" size="sm" onClick={handleCopyCode} className="h-8 rounded-lg border-border/50 text-xs">
-                      {codeCopied ? <Check className="w-3.5 h-3.5 mr-1.5 text-green-400" /> : <Copy className="w-3.5 h-3.5 mr-1.5" />}
+                    <Button variant="outline" size="sm" onClick={handleCopyCode} className="h-7 text-xs border-border/40 gap-1.5">
+                      {codeCopied ? <Check className="w-3.5 h-3.5 text-green-400" /> : <Copy className="w-3.5 h-3.5" />}
                       {codeCopied ? 'Copied!' : 'Copy Code'}
                     </Button>
                   </div>
-                  <div className="flex-1 overflow-hidden">
-                    <CodePanel code={aiResult} />
-                  </div>
+                  <div className="flex-1 overflow-hidden"><CodePanel code={aiResult} /></div>
                 </>
               )}
             </div>
           </DialogContent>
         </Dialog>
 
-        {/* Expo QR Modal */}
+        {/* ── QR Modal ─────────────────────────────────────────────── */}
         <Dialog open={qrModalOpen} onOpenChange={setQrModalOpen}>
           <DialogContent className="max-w-sm bg-card border-border/50">
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2 font-mono text-lg">
-                <QrCode className="w-5 h-5 text-primary" />
-                Test on Device
+              <DialogTitle className="flex items-center gap-2 font-mono text-base">
+                <QrCode className="w-4 h-4 text-primary" /> Test on Device
               </DialogTitle>
             </DialogHeader>
             <div className="flex flex-col items-center gap-4 py-2">
-              <div className="p-3 bg-white rounded-xl shadow-lg">
+              <div className="p-3 bg-white rounded-xl">
                 <img
-                  src={qrUrl}
-                  alt="Expo Snack QR Code"
-                  width={220}
-                  height={220}
-                  className="rounded-md"
+                  src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent('https://snack.expo.dev/')}`}
+                  width={200} height={200} alt="QR"
+                  className="rounded"
                 />
               </div>
-              <div className="text-center space-y-1">
-                <p className="text-sm font-semibold">Scan with Expo Go</p>
-                <p className="text-xs text-muted-foreground leading-relaxed">
-                  Opens Expo Snack. Paste your code there to run it on your physical device via the Expo Go app.
-                </p>
-              </div>
-              <div className="w-full flex gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="flex-1 h-9 border-border/50 text-xs"
-                  onClick={async () => {
-                    await navigator.clipboard.writeText(code);
-                    toast({ title: "Code copied!", description: "Paste it into Expo Snack" });
-                  }}
-                >
-                  <Copy className="w-3.5 h-3.5 mr-1.5" />
-                  Copy RN Code
+              <p className="text-xs text-muted-foreground text-center leading-relaxed">
+                Scan with Expo Go app → opens Expo Snack → paste your generated code to run on device.
+              </p>
+              <div className="flex gap-2 w-full">
+                <Button variant="outline" size="sm" className="flex-1 h-8 text-xs gap-1.5" onClick={async () => {
+                  await navigator.clipboard.writeText(generatedCode);
+                  toast({ title: 'Code copied for Expo Snack!' });
+                }}>
+                  <Copy className="w-3.5 h-3.5" /> Copy RN Code
                 </Button>
-                <Button
-                  size="sm"
-                  className="flex-1 h-9 bg-primary hover:bg-primary/90 text-xs font-semibold"
-                  onClick={() => window.open('https://snack.expo.dev/', '_blank')}
-                >
-                  <Smartphone className="w-3.5 h-3.5 mr-1.5" />
-                  Open Snack
+                <Button size="sm" className="flex-1 h-8 text-xs bg-primary gap-1.5" onClick={() => window.open('https://snack.expo.dev/', '_blank')}>
+                  Open Snack ↗
                 </Button>
               </div>
             </div>
