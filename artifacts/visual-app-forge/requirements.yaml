@@ -1,0 +1,20 @@
+packages:
+  "blockly": "Core drag-and-drop visual programming editor"
+  "jszip": "Generate Expo project zip files"
+  "file-saver": "Save generated zip files to user device"
+  "framer-motion": "Smooth page transitions and component animations"
+  "date-fns": "Format timestamps for project cards"
+  "prismjs": "Syntax highlighting for the generated React Native code panel"
+
+images:
+  - path: "artifacts/visual-app-forge/public/images/hero-bg.png"
+    description: "Abstract dark mode IDE background with glowing electric blue and purple tech grid lines, depth of field, sleek and modern"
+    aspect_ratio: "16:9"
+  - path: "artifacts/visual-app-forge/public/images/empty-projects.png"
+    description: "Minimalist 3D isometric illustration of a dark gray mobile phone outline with floating glowing blue code blocks, dark mode UI"
+    aspect_ratio: "1:1"
+
+notes:
+  - using @workspace/api-client-react for generated query hooks
+  - using @workspace/replit-auth-web for authentication state and login flows
+  - iframe preview injects Babel standalone to dynamically render React Native Web equivalents
